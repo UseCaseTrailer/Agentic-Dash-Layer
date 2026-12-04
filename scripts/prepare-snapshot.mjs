@@ -1,0 +1,11 @@
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+const secret = process.env.APP_SESSION_SECRET;
+if (!secret || secret.length < 32) throw new Error('Set APP_SESSION_SECRET before encrypting the snapshot.');
+const input = process.argv[2];
+if (!input) throw new Error('Pass the local gzip snapshot path. Never commit the plaintext input.');
+const iv = randomBytes(12), key = createHash('sha256').update(secret + ':snapshot-v1').digest();
+const cipher = createCipheriv('aes-256-gcm', key, iv);
+const encrypted = Buffer.concat([cipher.update(readFileSync(input)), cipher.final()]);
+writeFileSync(new URL('../server-data/export-snapshot.enc', import.meta.url), Buffer.concat([iv, cipher.getAuthTag(), encrypted]));
+console.log('Encrypted server-only snapshot prepared.');
