@@ -60,3 +60,61 @@ test('AI evidence ranks a specific job before unrelated records', () => {
   const d = sampleData(), evidence = evidenceFor(d, 'Explain job D101');
   assert.equal(evidence.filter(e => e.evidenceType === 'invoice')[0].job, 'D101');
 });
+test('status counts are disjoint, deduplicated and include missing amounts', () => {
+  const rows = [
+    { id: 'paid', job: 'J1', direction: 'AR', stage: 'Paid', amount: 300 },
+    { id: 'late', job: 'J1', direction: 'AR', stage: 'Sent', due: '2026-11-01', amount: null },
+    { id: 'late', job: 'J1', direction: 'AR', stage: 'Sent', due: '2026-11-01', amount: null },
+    { id: 'future', direction: 'AP', stage: 'Sent', due: '2026-12-30', amount: 50 },
+    { id: 'draft', direction: 'AR', stage: 'Draft', amount: 20 },
+    { id: 'review', direction: 'AP', stage: 'Requested', amount: 10 },
+    { id: 'void', direction: 'AR', stage: 'Void', amount: 10 },
+    { id: 'excluded', direction: 'AR', stage: 'Paid', amount: 900, eligible: false }
+  ];
+  const d = summarize({ asOf: '2026-12-04', invoices: rows, assets: [] }), c = d.stats.invoiceStatusCounts;
+  assert.equal(Object.values(c).reduce((n, b) => n + b.total, 0), 6);
+  assert.equal(c['Past due'].AR, 1); assert.equal(c.Paid.AR, 1); assert.equal(c['Awaiting due'].AP, 1);
+});
+test('cash ledger supports partial payments and excludes undated, future and duplicate movements', () => {
+  const movement = { id: 'p1', job: 'J1', direction: 'AR', date: '2026-11-11', amount: 40 };
+  const d = summarize({ asOf: '2026-12-04', invoices: [], assets: [], cashMovements: [movement, movement,
+    { ...movement, id: 'p2', amount: 60 }, { ...movement, id: 'out', direction: 'AP', amount: 30 },
+    { ...movement, id: 'bad', date: '2026-11-31' }, { ...movement, id: 'future', date: '2027-01-01' }, { ...movement, id: 'missing', date: '' }] });
+  assert.equal(d.cash.inflow, 100); assert.equal(d.cash.outflow, 30); assert.equal(d.stats.cashNet, 70);
+  assert.equal(d.cash.excluded, 3); assert.equal(d.cash.proxy, false); assert.equal(d.cash.periods.length, 6);
+  const proxy = summarize({ asOf: '2026-12-04', assets: [], invoices: [
+    { id: 'paid', direction: 'AR', stage: 'Paid', amount: 100, paidDate: '2026-12-01' },
+    { id: 'open', direction: 'AR', stage: 'Sent', amount: 9000, paidDate: '2026-12-01' },
+    { id: 'unknown', direction: 'AP', stage: 'Paid', amount: 50, paidDate: '' }] });
+  assert.equal(proxy.cash.inflow, 100); assert.equal(proxy.cash.proxy, true); assert.equal(proxy.cash.excluded, 1);
+});
+test('project margins keep revenue/cost baselines independent from invoices and preserve unknown or conflicting inputs', () => {
+  const d = summarize({ asOf: '2026-12-04', assets: [], invoices: [{ id: 'i', job: 'J1', direction: 'AR', stage: 'Paid', amount: 9999 }],
+    projectFinancials: [
+      { id: 'm1', job: 'J1', revenue: 1000, directCost: 800, targetMargin: 25 },
+      { id: 'm2', job: 'J2', revenue: 100, directCost: 125 },
+      { id: 'm3', job: 'J3', revenue: 0, directCost: 20 },
+      { id: 'm4', job: 'J4', revenue: 100, directCost: null },
+      { id: 'm5', job: 'J5', revenue: 100, directCost: 0, sample: true },
+      { id: 'm6', job: 'J6', revenue: 100, directCost: 20 }, { id: 'm7', job: 'J6', revenue: 200, directCost: 30 }
+    ] });
+  const margin = id => d.margins.find(m => m.job === id);
+  assert.equal(margin('J1').grossProfit, 200); assert.equal(margin('J1').margin, 20); assert.equal(margin('J1').variance, -5);
+  assert.equal(margin('J2').margin, -25); assert.equal(margin('J3').grossProfit, -20); assert.equal(margin('J3').margin, null);
+  assert.equal(margin('J4').grossProfit, null); assert.equal(margin('J5').margin, 100); assert.equal(margin('J5').sample, true);
+  assert.equal(margin('J6').basis, 'Conflicting baselines'); assert.equal(d.stats.marginProjects, 2);
+});
+
+test('live Asana reads structured project economics and explicit payment values', () => {
+  const membership = role => ({ project: { gid: PROJECTS.find(p => p.role === role).id }, section: { name: 'Finance baseline' } });
+  const data = normalizeAsana([], [{ gid: 'baseline', name: 'Project baseline', memberships: [membership('delivery')], custom_fields: [
+    { gid: FIELDS.job, text_value: '1706' }, { name: 'Project revenue (USD)', number_value: 1000 },
+    { name: 'Project direct cost (USD)', number_value: 650 }, { name: 'Margin target (%)', number_value: 30 }
+  ] }, { gid: 'payment', name: 'Invoice', memberships: [membership('finance')], custom_fields: [
+    { gid: FIELDS.job, text_value: '1706' }, { gid: FIELDS.amount, number_value: 1000 },
+    { gid: FIELDS.direction, enum_value: { name: 'AR' } }, { gid: FIELDS.invoiceStatus, enum_value: { name: 'Paid' } },
+    { name: 'Payment amount (USD)', number_value: 400 }, { name: 'Payment date', text_value: '2026-12-01' }
+  ] }]);
+  assert.equal(data.margins[0].margin, 35); assert.equal(data.margins[0].sample, false);
+  assert.equal(data.cash.rows[0].amount, 400); assert.equal(data.cash.proxy, false);
+});
